@@ -607,6 +607,14 @@ extern "system" fn stand_in_proc(
             end_title("window closed", Box::new(|| {}));
             return 0;
         }
+        // macOS Quit (Cmd+Q, Dock or app menu) sends WM_QUERYENDSESSION and,
+        // if accepted, calls TerminateProcess before the title can save.
+        // Refuse it so Wine leaves the process alone, and suspend the title
+        // through `end_title`, as on close.
+        wm::WM_QUERYENDSESSION => {
+            end_title("quit", Box::new(|| {}));
+            return 0;
+        }
         // No window menu from the keyboard (see `window_proc`): here it
         // would stop only this thread, but it takes keys the title wants.
         wm::WM_SYSCOMMAND if wparam & 0xFFF0 == wm::SC_KEYMENU as usize => return 0,
@@ -1281,5 +1289,161 @@ mod tests {
         }
         let seen = COMMANDS.with(|c| c.borrow().clone());
         assert_eq!(seen, [wm::SC_MINIMIZE as usize]);
+    }
+
+    #[test]
+    fn enum_windows_sees_the_stand_in_and_not_the_title_window() {
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("enum-check"),
+            0,
+            0,
+            0,
+            10,
+            10,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        let stand_in = stand_in_of(hwnd);
+        assert!(!stand_in.is_null());
+
+        unsafe extern "system" fn collect(win: HWND, data: LPARAM) -> i32 {
+            // SAFETY: data points to our live Vec<usize>.
+            unsafe { &mut *(data as *mut Vec<usize>) }.push(win as usize);
+            1
+        }
+        let mut windows: Vec<usize> = Vec::new();
+        // SAFETY: synchronous enumeration over top-level windows.
+        let ok = unsafe { wm::EnumWindows(Some(collect), (&raw mut windows) as LPARAM) };
+        // SAFETY: our window on this thread.
+        unsafe { wm::DestroyWindow(hwnd) };
+        assert_ne!(ok, 0);
+        assert!(
+            windows.contains(&(stand_in as usize)),
+            "EnumWindows should include the stand-in window"
+        );
+        assert!(
+            !windows.contains(&(hwnd as usize)),
+            "EnumWindows must not include the message-only title window"
+        );
+    }
+
+    const QUIT_MARKER_ENV: &str = "MACBOX_TEST_QUIT_MARKER";
+    static QUIT_REPLY_WRITTEN: AtomicBool = AtomicBool::new(false);
+
+    fn append_marker(line: &str) {
+        use std::io::Write;
+        if let Ok(path) = std::env::var(QUIT_MARKER_ENV)
+            && let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+        {
+            let _ = writeln!(file, "{line}");
+            let _ = file.flush();
+        }
+    }
+
+    extern "system" fn quit_constrained_routine(flag: u8, _: *mut c_void) {
+        append_marker(&format!("constrained:{flag}"));
+    }
+
+    extern "system" fn quit_suspend_routine(flag: u8, _: *mut c_void) {
+        append_marker(&format!("suspended:{flag}"));
+        // Wait briefly for the main thread to flush the WM_QUERYENDSESSION
+        // return value before `end_title` terminates the process.
+        for _ in 0..100 {
+            if QUIT_REPLY_WRITTEN.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn quit_request_suspends_the_title_before_ending_the_process() {
+        const NAME: &str = "modules::lifecycle::tests::quit_request_suspends_the_title_before_ending_the_process";
+        if std::env::var_os(QUIT_MARKER_ENV).is_some() {
+            let (mut c_reg, mut s_reg) = (0, 0);
+            assert_eq!(
+                RegisterAppConstrainedChangeNotification(
+                    Some(quit_constrained_routine),
+                    std::ptr::null_mut(),
+                    &mut c_reg,
+                ),
+                0
+            );
+            assert_eq!(
+                RegisterAppStateChangeNotification(
+                    Some(quit_suspend_routine),
+                    std::ptr::null_mut(),
+                    &mut s_reg,
+                ),
+                0
+            );
+            let null = std::ptr::null_mut();
+            let hwnd = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("quit-child"),
+                0,
+                0,
+                0,
+                10,
+                10,
+                null,
+                null,
+                null,
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            let stand_in = stand_in_of(hwnd);
+            assert!(!stand_in.is_null());
+            // SAFETY: stand-in is a live window whose thread pumps messages.
+            let reply = unsafe { wm::SendMessageW(stand_in, wm::WM_QUERYENDSESSION, 0, 0) };
+            append_marker(&format!("reply:{reply}"));
+            QUIT_REPLY_WRITTEN.store(true, Ordering::Release);
+            // `end_title` terminates this process once suspend completes.
+            std::thread::sleep(Duration::from_secs(5));
+            panic!("end_title did not terminate the process after WM_QUERYENDSESSION");
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let marker = format!(r"Z:\tmp\macbox-quit-test-{}-{nanos}.log", std::process::id());
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(&exe)
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(QUIT_MARKER_ENV, &marker)
+            .output()
+            .unwrap();
+        let contents = std::fs::read_to_string(&marker).unwrap_or_default();
+        let _ = std::fs::remove_file(&marker);
+        assert!(
+            out.status.success(),
+            "child failed (status={:?}):\nstdout:\n{}\nstderr:\n{}\nmarker:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+            contents,
+        );
+        let lines: Vec<&str> = contents.lines().collect();
+        assert!(
+            lines.contains(&"reply:0"),
+            "WM_QUERYENDSESSION must return 0 to refuse immediate TerminateProcess; got {lines:?}"
+        );
+        let c_pos = lines.iter().position(|&l| l == "constrained:1");
+        let s_pos = lines.iter().position(|&l| l == "suspended:1");
+        assert!(
+            c_pos.is_some() && s_pos.is_some() && c_pos < s_pos,
+            "constrained must run before suspended on quit; got {lines:?}"
+        );
     }
 }
